@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 
 #define MAX_W 512
 #define MAX_H 512
@@ -46,6 +47,9 @@
 #define ID_ZOOMOUT 206
 #define ID_PAL_PP 401
 #define ID_PAL_PIET 402
+#define ID_RUN    501
+#define ID_INPUT  502
+#define ID_NOINPUT 503
 #define ID_ABOUT  301
 
 /* ---------------------------------------------------------------- palette */
@@ -78,6 +82,34 @@ static const char *PIET_COMMANDS[3][6] = {
     { "Noop", "Add",      "Divide", "Greater", "Duplicate",  "In(char)"   },
     { "Push", "Subtract", "Mod",    "Pointer", "Roll",       "Out(number)"},
     { "Pop",  "Multiply", "Not",    "Switch",  "In(number)", "Out(char)"  }
+};
+
+/* Command identities. The name tables above are what the status bar shows;
+   these are what the interpreter executes, laid out in the same shape so the
+   two can be read side by side. */
+enum {
+    C_NOOP, C_PUSH, C_POP, C_ADD, C_SUB, C_MUL, C_DIV, C_MOD, C_NOT,
+    C_GREATER, C_POINTER, C_SWITCH, C_DUP, C_ROLL, C_IN_INT, C_IN_CHAR,
+    C_OUT_INT, C_OUT_CHAR, C_PUSH_STACK, C_ROLL_CTX, C_PUSH_UP, C_PUSH_DOWN,
+    C_PULL_UP, C_UP, C_DOWN, C_NEGATE, C_EQUAL, C_LESSER, C_SIZE, C_DEPTH,
+    C_READ, C_WRITE, C_NCOMMANDS
+};
+
+static const int PP_IDS[2][4][4] = {
+    { { C_NOOP,      C_PUSH,    C_PUSH_STACK, C_POP     },
+      { C_DUP,       C_ROLL,    C_ROLL_CTX,   C_PUSH_UP },
+      { C_PUSH_DOWN, C_PULL_UP, C_UP,         C_DOWN    },
+      { C_ADD,       C_SUB,     C_MUL,        C_DIV     } },
+    { { C_MOD,       C_NEGATE,  C_NOT,        C_GREATER },
+      { C_EQUAL,     C_LESSER,  C_SIZE,       C_IN_INT  },
+      { C_IN_CHAR,   C_OUT_INT, C_OUT_CHAR,   C_DEPTH   },
+      { C_READ,      C_WRITE,   C_POINTER,    C_SWITCH  } }
+};
+
+static const int PIET_IDS[3][6] = {
+    { C_NOOP, C_ADD, C_DIV, C_GREATER, C_DUP,    C_IN_CHAR },
+    { C_PUSH, C_SUB, C_MOD, C_POINTER, C_ROLL,   C_OUT_INT },
+    { C_POP,  C_MUL, C_NOT, C_SWITCH,  C_IN_INT, C_OUT_CHAR }
 };
 
 /* Eighteen hues by lightness: light, normal, dark, in hue order
@@ -117,6 +149,25 @@ static int piet_hl(COLORREF c, int *hue, int *light)
         for (h = 0; h < 6; h++)
             if (PIET_PALETTE[l][h] == c) { *hue = h; *light = l; return 1; }
     return 0;
+}
+
+/* Returns a command id, or -1 if the transition doesn't name one. */
+static int command_id(COLORREF from, COLORREF to)
+{
+    if (from == C_BLACK || to == C_BLACK || from == C_WHITE || to == C_WHITE)
+        return -1;
+
+    if (palette_mode == PAL_PIETPP) {
+        int fr, fg, fb, tr, tg, tb;
+        if (!pp_levels(from, &fr, &fg, &fb) || !pp_levels(to, &tr, &tg, &tb))
+            return -1;
+        return PP_IDS[(tg - fg) & 1][(tb - fb) & 3][(tr - fr) & 3];
+    } else {
+        int fh, fl, th, tl;
+        if (!piet_hl(from, &fh, &fl) || !piet_hl(to, &th, &tl))
+            return -1;
+        return PIET_IDS[((tl - fl) % 3 + 3) % 3][((th - fh) % 6 + 6) % 6];
+    }
 }
 
 static const char *command_for(COLORREF from, COLORREF to)
@@ -170,6 +221,7 @@ static int hover_x = -1, hover_y = -1;
 static int dirty = 0;
 static char filename[MAX_PATH] = "";
 static HWND hwnd_main;
+static char *run_input = NULL;
 
 static void set_colour(COLORREF c)
 {
@@ -319,6 +371,446 @@ static int load_ppm(const char *path, int *snapped)
     fclose(f);
     cw = w; ch = h;
     return 1;
+}
+
+/* ----------------------------------------------------------- interpreter */
+
+/* Values on a stack are either numbers or nested stacks (Piet++ only). */
+typedef struct Stack Stack;
+typedef struct {
+    int is_stack;
+    long num;
+    Stack *sub;
+} Value;
+
+struct Stack {
+    Value *v;
+    int n, cap;
+    Stack *parent;
+};
+
+static Stack *stack_new(Stack *parent)
+{
+    Stack *s = (Stack *)calloc(1, sizeof(Stack));
+    if (s) s->parent = parent;
+    return s;
+}
+
+static void stack_free(Stack *s)
+{
+    int i;
+    if (!s) return;
+    for (i = 0; i < s->n; i++)
+        if (s->v[i].is_stack) stack_free(s->v[i].sub);
+    free(s->v);
+    free(s);
+}
+
+static int stack_push(Stack *s, Value v)
+{
+    if (s->n == s->cap) {
+        int cap = s->cap ? s->cap * 2 : 16;
+        Value *nv = (Value *)realloc(s->v, sizeof(Value) * cap);
+        if (!nv) return 0;
+        s->v = nv;
+        s->cap = cap;
+    }
+    s->v[s->n++] = v;
+    return 1;
+}
+
+static Value make_num(long n)
+{
+    Value v;
+    v.is_stack = 0;
+    v.num = n;
+    v.sub = NULL;
+    return v;
+}
+
+/* Interpreter state, kept in one struct so a run leaves nothing behind. */
+typedef struct {
+    Stack *root;
+    Stack *sp;
+    int dp, cc;
+    int x, y;
+    char *out;
+    int out_n, out_cap;
+    const char *in;
+    int in_pos;
+    long steps;
+    int halted;
+} Run;
+
+static void emit(Run *r, const char *fmt, ...)
+{
+    char tmp[64];
+    int len;
+    va_list ap;
+    va_start(ap, fmt);
+    len = vsprintf(tmp, fmt, ap);
+    va_end(ap);
+    if (r->out_n + len + 1 > r->out_cap) {
+        int cap = r->out_cap ? r->out_cap * 2 : 4096;
+        char *no;
+        while (r->out_n + len + 1 > cap) cap *= 2;
+        no = (char *)realloc(r->out, cap);
+        if (!no) return;
+        r->out = no;
+        r->out_cap = cap;
+    }
+    memcpy(r->out + r->out_n, tmp, len);
+    r->out_n += len;
+    r->out[r->out_n] = 0;
+}
+
+/* --- colour classification for the running dialect ---------------------- */
+
+static int cell_black(int x, int y)
+{
+    if (x < 0 || y < 0 || x >= cw || y >= ch) return 1;
+    return canvas[y][x] == C_BLACK;
+}
+
+static int cell_white(int x, int y)
+{
+    int a, b, c;
+    if (x < 0 || y < 0 || x >= cw || y >= ch) return 0;
+    if (canvas[y][x] == C_BLACK) return 0;      /* black is a wall, not a free zone */
+    if (canvas[y][x] == C_WHITE) return 1;
+    /* anything off the palette counts as white, as the Piet spec allows */
+    if (palette_mode == PAL_PIETPP) return !pp_levels(canvas[y][x], &a, &b, &c);
+    return !piet_hl(canvas[y][x], &a, &b);
+}
+
+/* --- block geometry ----------------------------------------------------- */
+
+static int blk_mark[MAX_H][MAX_W];
+static int blk_stamp = 0;
+
+/* Flood fills the block containing (x,y), returning its size and the extreme
+   codel for the current DP/CC. */
+static int block_scan(int x, int y, int dp, int cc, int *ex, int *ey)
+{
+    static int qx[MAX_W * MAX_H], qy[MAX_W * MAX_H];
+    int head = 0, tail = 0, size = 0;
+    COLORREF col = canvas[y][x];
+    int dx = 0, dy = 0, sx = 0, sy = 0, side;
+    long bestd = 0, bests = 0;
+
+    switch (dp) {
+    case 0: dx = 1; break;
+    case 1: dy = 1; break;
+    case 2: dx = -1; break;
+    default: dy = -1; break;
+    }
+    side = (dp + (cc == 0 ? 3 : 1)) % 4;
+    switch (side) {
+    case 0: sx = 1; break;
+    case 1: sy = 1; break;
+    case 2: sx = -1; break;
+    default: sy = -1; break;
+    }
+
+    *ex = x; *ey = y;
+    blk_stamp++;
+    qx[tail] = x; qy[tail] = y; tail++;
+    blk_mark[y][x] = blk_stamp;
+
+    while (head < tail) {
+        int px = qx[head], py = qy[head], i;
+        long d, sd;
+        head++;
+        size++;
+        d = (long)px * dx + (long)py * dy;
+        sd = (long)px * sx + (long)py * sy;
+        if (size == 1 || d > bestd || (d == bestd && sd > bests)) {
+            if (size == 1 || d > bestd) { bestd = d; bests = sd; *ex = px; *ey = py; }
+            else { bests = sd; *ex = px; *ey = py; }
+        }
+        for (i = 0; i < 4; i++) {
+            int nx = px + (i == 0) - (i == 2);
+            int ny = py + (i == 1) - (i == 3);
+            if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
+            if (blk_mark[ny][nx] == blk_stamp) continue;
+            if (canvas[ny][nx] != col) continue;
+            blk_mark[ny][nx] = blk_stamp;
+            qx[tail] = nx; qy[tail] = ny; tail++;
+        }
+    }
+    return size;
+}
+
+/* --- commands ----------------------------------------------------------- */
+
+static long pop_num(Run *r, int *ok)
+{
+    Stack *s = r->sp;
+    *ok = 0;
+    if (s->n == 0 || s->v[s->n - 1].is_stack) return 0;
+    *ok = 1;
+    return s->v[--s->n].num;
+}
+
+static void exec_cmd(Run *r, int cmd, int size)
+{
+    Stack *s = r->sp;
+    int ok1, ok2;
+    long a, b;
+
+    switch (cmd) {
+    case C_NOOP: case C_ROLL_CTX: case C_READ: case C_WRITE:
+        break;
+    case C_PUSH:
+        stack_push(s, make_num(size));
+        break;
+    case C_POP:
+        if (s->n) { if (s->v[s->n - 1].is_stack) stack_free(s->v[s->n - 1].sub); s->n--; }
+        break;
+    case C_ADD: case C_SUB: case C_MUL: case C_DIV: case C_MOD:
+    case C_GREATER: case C_EQUAL: case C_LESSER:
+        b = pop_num(r, &ok1);
+        a = pop_num(r, &ok2);
+        if (!ok1 || !ok2) {
+            if (ok1) stack_push(s, make_num(b));
+            break;
+        }
+        switch (cmd) {
+        case C_ADD: stack_push(s, make_num(a + b)); break;
+        case C_SUB: stack_push(s, make_num(a - b)); break;
+        case C_MUL: stack_push(s, make_num(a * b)); break;
+        case C_DIV:
+            if (b == 0) { stack_push(s, make_num(a)); stack_push(s, make_num(b)); }
+            else stack_push(s, make_num(a / b));
+            break;
+        case C_MOD:
+            if (b == 0) { stack_push(s, make_num(a)); stack_push(s, make_num(b)); }
+            else { long m = a % b; if (m && ((m < 0) != (b < 0))) m += b;
+                   stack_push(s, make_num(m)); }
+            break;
+        case C_GREATER: stack_push(s, make_num(a > b ? 1 : 0)); break;
+        case C_EQUAL:   stack_push(s, make_num(a == b ? 1 : 0)); break;
+        default:        stack_push(s, make_num(a < b ? 1 : 0)); break;
+        }
+        break;
+    case C_NOT:
+        a = pop_num(r, &ok1);
+        if (ok1) stack_push(s, make_num(a == 0 ? 1 : 0));
+        break;
+    case C_NEGATE:
+        a = pop_num(r, &ok1);
+        if (ok1) stack_push(s, make_num(-a));
+        break;
+    case C_POINTER:
+        a = pop_num(r, &ok1);
+        if (ok1) r->dp = (int)(((r->dp + a) % 4 + 4) % 4);
+        break;
+    case C_SWITCH:
+        a = pop_num(r, &ok1);
+        if (ok1) r->cc = (int)((r->cc + (a < 0 ? -a : a)) % 2);
+        break;
+    case C_DUP:
+        if (s->n && !s->v[s->n - 1].is_stack)
+            stack_push(s, make_num(s->v[s->n - 1].num));
+        break;
+    case C_ROLL: {
+        long rolls, depth, i;
+        rolls = pop_num(r, &ok1);
+        depth = pop_num(r, &ok2);
+        if (!ok1 || !ok2 || depth < 0 || depth > s->n) break;
+        for (i = 0; i < (rolls < 0 ? -rolls : rolls); i++) {
+            if (rolls > 0) {
+                Value top = s->v[s->n - 1];
+                memmove(&s->v[s->n - depth + 1], &s->v[s->n - depth],
+                        sizeof(Value) * (depth - 1));
+                s->v[s->n - depth] = top;
+            } else {
+                Value bot = s->v[s->n - depth];
+                memmove(&s->v[s->n - depth], &s->v[s->n - depth + 1],
+                        sizeof(Value) * (depth - 1));
+                s->v[s->n - 1] = bot;
+            }
+        }
+        break;
+    }
+    case C_PUSH_STACK: {
+        Value v;
+        v.is_stack = 1;
+        v.num = 0;
+        v.sub = stack_new(s);
+        if (v.sub) stack_push(s, v);
+        break;
+    }
+    case C_PUSH_UP:
+        if (s->n && s->parent) { stack_push(s->parent, s->v[--s->n]); }
+        break;
+    case C_PUSH_DOWN:
+        if (s->n >= 2 && s->v[s->n - 2].is_stack) {
+            Value v = s->v[--s->n];
+            stack_push(s->v[s->n - 1].sub, v);
+        }
+        break;
+    case C_PULL_UP:
+        if (s->n && s->v[s->n - 1].is_stack && s->v[s->n - 1].sub->n) {
+            Stack *sub = s->v[s->n - 1].sub;
+            stack_push(s, sub->v[--sub->n]);
+        }
+        break;
+    case C_UP:
+        if (s->parent) r->sp = s->parent;
+        break;
+    case C_DOWN:
+        if (s->n && s->v[s->n - 1].is_stack) r->sp = s->v[s->n - 1].sub;
+        break;
+    case C_SIZE:
+        if (s->n)
+            stack_push(s, make_num(s->v[s->n - 1].is_stack
+                                   ? s->v[s->n - 1].sub->n : -1));
+        break;
+    case C_DEPTH: {
+        long d = 0;
+        Stack *cur = r->sp;
+        while (cur->parent) { d++; cur = cur->parent; }
+        stack_push(s, make_num(d));
+        break;
+    }
+    case C_IN_INT: {
+        long v = 0;
+        int sign = 1, got = 0;
+        while (r->in[r->in_pos] == ' ' || r->in[r->in_pos] == '\n' ||
+               r->in[r->in_pos] == '\r' || r->in[r->in_pos] == '\t') r->in_pos++;
+        if (r->in[r->in_pos] == '-') { sign = -1; r->in_pos++; }
+        while (r->in[r->in_pos] >= '0' && r->in[r->in_pos] <= '9') {
+            v = v * 10 + (r->in[r->in_pos++] - '0');
+            got = 1;
+        }
+        if (got) stack_push(s, make_num(sign * v));
+        break;
+    }
+    case C_IN_CHAR:
+        if (r->in[r->in_pos]) stack_push(s, make_num((unsigned char)r->in[r->in_pos++]));
+        break;
+    case C_OUT_INT: case C_OUT_CHAR:
+        if (s->n) {
+            Value v = s->v[--s->n];
+            if (v.is_stack) {
+                int i;
+                for (i = 0; i < v.sub->n; i++)
+                    if (!v.sub->v[i].is_stack) {
+                        if (cmd == C_OUT_INT) emit(r, "%ld", v.sub->v[i].num);
+                        else emit(r, "%c", (int)(v.sub->v[i].num & 0xFF));
+                    }
+                stack_free(v.sub);
+            } else if (cmd == C_OUT_INT) {
+                emit(r, "%ld", v.num);
+            } else {
+                emit(r, "%c", (int)(v.num & 0xFF));
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* --- the loop ----------------------------------------------------------- */
+
+/* Slides through white. Returns 1 and sets *nx,*ny, or 0 if the white region
+   is closed -- which is how a program halts. A state is (codel, DP, CC); seeing
+   one twice means the interpreter is going in circles. */
+static int slide_stamp[MAX_H][MAX_W];
+static unsigned char slide_bits[MAX_H][MAX_W];
+static int slide_id = 0;
+
+static int slide(Run *r, int x, int y, int *nx, int *ny)
+{
+    slide_id++;
+    for (;;) {
+        int dx = 0, dy = 0, tx, ty, bit;
+
+        if (slide_stamp[y][x] != slide_id) {
+            slide_stamp[y][x] = slide_id;
+            slide_bits[y][x] = 0;
+        }
+        bit = 1 << (r->dp * 2 + r->cc);
+        if (slide_bits[y][x] & bit) return 0;
+        slide_bits[y][x] |= (unsigned char)bit;
+
+        switch (r->dp) {
+        case 0: dx = 1; break;
+        case 1: dy = 1; break;
+        case 2: dx = -1; break;
+        default: dy = -1; break;
+        }
+        tx = x + dx; ty = y + dy;
+        while (cell_white(tx, ty)) { x = tx; y = ty; tx += dx; ty += dy; }
+        if (cell_black(tx, ty)) {
+            r->cc ^= 1;
+            r->dp = (r->dp + 1) % 4;
+            continue;
+        }
+        *nx = tx; *ny = ty;
+        return 1;
+    }
+}
+
+#define RUN_STEP_LIMIT 20000000L
+
+/* Runs the canvas. Caller frees *out. Returns 1 if it halted, 0 if it hit the
+   step limit. */
+static int interpret(const char *input, char **out, long *steps)
+{
+    Run r;
+    int ok = 1;
+
+    memset(&r, 0, sizeof(r));
+    r.root = stack_new(NULL);
+    r.sp = r.root;
+    r.in = input ? input : "";
+
+    while (!r.halted && r.steps < RUN_STEP_LIMIT) {
+        int ex = 0, ey = 0, size, attempt, moved = 0;
+        (void)size;
+        COLORREF col = canvas[r.y][r.x];
+        r.steps++;
+        for (attempt = 0; attempt < 8; attempt++) {
+            int dx = 0, dy = 0, nx, ny;
+            size = block_scan(r.x, r.y, r.dp, r.cc, &ex, &ey);
+            switch (r.dp) {
+            case 0: dx = 1; break;
+            case 1: dy = 1; break;
+            case 2: dx = -1; break;
+            default: dy = -1; break;
+            }
+            nx = ex + dx; ny = ey + dy;
+            if (cell_black(nx, ny)) {
+                if (attempt % 2 == 0) r.cc ^= 1;
+                else r.dp = (r.dp + 1) % 4;
+                continue;
+            }
+            if (cell_white(nx, ny)) {
+                int lx, ly;
+                if (!slide(&r, nx, ny, &lx, &ly)) { r.halted = 1; moved = 1; break; }
+                r.x = lx; r.y = ly;
+                moved = 1;
+                break;
+            }
+            {
+                int cmd = command_id(col, canvas[ny][nx]);
+                if (cmd >= 0) exec_cmd(&r, cmd, size);
+                r.x = nx; r.y = ny;
+                moved = 1;
+                break;
+            }
+        }
+        if (!moved) r.halted = 1;
+    }
+
+    if (r.steps >= RUN_STEP_LIMIT) ok = 0;
+    stack_free(r.root);
+    *out = r.out ? r.out : NULL;
+    *steps = r.steps;
+    return ok;
 }
 
 /* ------------------------------------------------------------------- paint */
@@ -513,6 +1005,76 @@ static void do_open(HWND hwnd)
     }
 }
 
+static void do_run(HWND hwnd)
+{
+    char *out = NULL;
+    long steps = 0;
+    int halted;
+    char *msg;
+    size_t n;
+
+    HCURSOR old = SetCursor(LoadCursor(NULL, IDC_WAIT));
+    halted = interpret(run_input, &out, &steps);
+    SetCursor(old);
+
+    n = (out ? strlen(out) : 0);
+    if (n > 8000) { out[8000] = 0; n = 8000; }
+
+    msg = (char *)malloc(n + 256);
+    if (!msg) { free(out); return; }
+
+    if (n == 0)
+        sprintf(msg, "(no output)\n\n%s after %ld steps.",
+                halted ? "Halted" : "Stopped at the step limit", steps);
+    else
+        sprintf(msg, "%s%s\n\n%s after %ld steps.",
+                out, n == 8000 ? "\n...(truncated)" : "",
+                halted ? "Halted" : "Stopped at the step limit", steps);
+
+    MessageBoxA(hwnd, msg,
+                palette_mode == PAL_PIETPP ? "Run (Piet++)" : "Run (Piet)",
+                halted ? MB_ICONINFORMATION : MB_ICONWARNING);
+    free(msg);
+    free(out);
+}
+
+static void do_set_input(HWND hwnd)
+{
+    OPENFILENAMEA ofn;
+    char path[MAX_PATH] = "";
+    FILE *f;
+    long len;
+
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = "Text files (*.txt)\0*.txt\0All files\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameA(&ofn)) return;
+
+    f = fopen(path, "rb");
+    if (!f) { MessageBoxA(hwnd, "Could not read that file.", "Input", MB_ICONERROR); return; }
+    fseek(f, 0, SEEK_END);
+    len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len < 0 || len > (1L << 20)) { fclose(f);
+        MessageBoxA(hwnd, "That file is too large to use as input.", "Input", MB_ICONERROR);
+        return; }
+    free(run_input);
+    run_input = (char *)malloc((size_t)len + 1);
+    if (!run_input) { fclose(f); return; }
+    len = (long)fread(run_input, 1, (size_t)len, f);
+    run_input[len] = 0;
+    fclose(f);
+    {
+        char note[MAX_PATH + 64];
+        sprintf(note, "%ld bytes will be fed to the input commands.", len);
+        MessageBoxA(hwnd, note, "Input", MB_ICONINFORMATION);
+    }
+}
+
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -553,6 +1115,16 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             tool = LOWORD(wp);
             CheckMenuRadioItem(GetMenu(hwnd), ID_PENCIL, ID_PICK, tool, MF_BYCOMMAND);
             break;
+        case ID_RUN:
+            do_run(hwnd);
+            break;
+        case ID_INPUT:
+            do_set_input(hwnd);
+            break;
+        case ID_NOINPUT:
+            free(run_input);
+            run_input = NULL;
+            break;
         case ID_PAL_PP:
         case ID_PAL_PIET:
             palette_mode = (LOWORD(wp) == ID_PAL_PP) ? PAL_PIETPP : PAL_PIET;
@@ -587,6 +1159,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         "Left click paints, right click picks up a colour, and the status "
                         "bar names the command that the last colour change would perform "
                         "in the dialect the palette is set to.\n\n"
+                        "Run (F5) interprets the canvas in that dialect and shows "
+                        "what it printed.\n\n"
                         "Saves plain PPM (P3), one pixel per codel.",
                         "About", MB_ICONINFORMATION);
             break;
@@ -616,6 +1190,7 @@ static HMENU build_menu(void)
     HMENU file = CreatePopupMenu();
     HMENU tools = CreatePopupMenu();
     HMENU pal = CreatePopupMenu();
+    HMENU run = CreatePopupMenu();
     HMENU help = CreatePopupMenu();
 
     AppendMenuA(file, MF_STRING, ID_NEW, "&New\tCtrl+N");
@@ -632,6 +1207,11 @@ static HMENU build_menu(void)
     AppendMenuA(tools, MF_STRING, ID_ZOOMIN, "Zoom &in\t+");
     AppendMenuA(tools, MF_STRING, ID_ZOOMOUT, "Zoom &out\t-");
 
+    AppendMenuA(run, MF_STRING, ID_RUN, "&Run\tF5");
+    AppendMenuA(run, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(run, MF_STRING, ID_INPUT, "Set &input from file...");
+    AppendMenuA(run, MF_STRING, ID_NOINPUT, "&Clear input");
+
     AppendMenuA(pal, MF_STRING | MF_CHECKED, ID_PAL_PP, "Piet&++ (64 colours)");
     AppendMenuA(pal, MF_STRING, ID_PAL_PIET, "&Piet (20 colours)");
 
@@ -640,6 +1220,7 @@ static HMENU build_menu(void)
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)file, "&File");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)tools, "&Tools");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)pal, "&Palette");
+    AppendMenuA(bar, MF_POPUP, (UINT_PTR)run, "&Run");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)help, "&Help");
     return bar;
 }
@@ -655,6 +1236,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev_inst, LPSTR cmdline, int show)
         { FVIRTKEY | FCONTROL, 'S', ID_SAVE },
         { FVIRTKEY, VK_OEM_PLUS, ID_ZOOMIN },
         { FVIRTKEY, VK_OEM_MINUS, ID_ZOOMOUT },
+        { FVIRTKEY, VK_F5, ID_RUN },
     };
 
     (void)prev_inst;

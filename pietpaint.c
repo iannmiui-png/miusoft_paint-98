@@ -319,6 +319,15 @@ static int nearest_level(int v)
     return best;
 }
 
+/* Is this colour exactly on the given palette? */
+static int exact_on(COLORREF c, int mode)
+{
+    int a, b, d;
+    if (c == C_BLACK || c == C_WHITE) return 1;
+    if (mode == PAL_PIETPP) return pp_levels(c, &a, &b, &d);
+    return piet_hl(c, &a, &b);
+}
+
 /* Nearest colour on the active palette, by squared RGB distance. */
 static COLORREF snap(int r, int g, int b)
 {
@@ -342,34 +351,60 @@ static COLORREF snap(int r, int g, int b)
     }
 }
 
-static int load_ppm(const char *path, int *snapped)
+static int load_ppm(const char *path, int *snapped, int *switched)
 {
     FILE *f = fopen(path, "rb");
     int w, h, maxv, x, y, c1, c2, c3;
+    int n_pp = 0, n_piet = 0, want;
 
     *snapped = 0;
+    *switched = 0;
     if (!f) return 0;
     if (fgetc(f) != 'P' || fgetc(f) != '3') { fclose(f); return 0; }
     if (!ppm_token(f, &w) || !ppm_token(f, &h) || !ppm_token(f, &maxv)) { fclose(f); return 0; }
     if (w < 1 || h < 1 || w > MAX_W || h > MAX_H) { fclose(f); return 0; }
 
+    /* First pass: store the colours as they are and see which palette they
+       belong to, so opening a Piet file doesn't get rounded onto the Piet++
+       palette (which would quietly destroy the program). */
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
             int r, g, b;
-            COLORREF got;
+            COLORREF c;
             if (!ppm_token(f, &c1) || !ppm_token(f, &c2) || !ppm_token(f, &c3)) {
                 fclose(f); return 0;
             }
             r = c1 * 255 / (maxv ? maxv : 255);
             g = c2 * 255 / (maxv ? maxv : 255);
             b = c3 * 255 / (maxv ? maxv : 255);
-            got = snap(r, g, b);
-            if (got != RGB(r, g, b)) *snapped = 1;
-            canvas[y][x] = got;
+            c = RGB(r, g, b);
+            canvas[y][x] = c;
+            if (exact_on(c, PAL_PIETPP)) n_pp++;
+            if (exact_on(c, PAL_PIET)) n_piet++;
         }
     }
     fclose(f);
     cw = w; ch = h;
+
+    /* Prefer the palette that explains more of the image; a tie keeps the
+       current one, since black and white fit both. */
+    want = (n_piet > n_pp) ? PAL_PIET : (n_pp > n_piet ? PAL_PIETPP : palette_mode);
+    if (want != palette_mode) {
+        palette_mode = want;
+        *switched = 1;
+        if (palette_mode == PAL_PIET) { cur = RGB(0xFF, 0x00, 0x00); prev = RGB(0xFF, 0xFF, 0x00); }
+        else { cur = RGB(0x55, 0x00, 0x00); prev = RGB(0x00, 0x55, 0x55); }
+    }
+
+    /* Second pass: anything still off the chosen palette gets snapped. */
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            COLORREF got = snap(GetRValue(canvas[y][x]), GetGValue(canvas[y][x]),
+                                GetBValue(canvas[y][x]));
+            if (got != canvas[y][x]) *snapped = 1;
+            canvas[y][x] = got;
+        }
+    }
     return 1;
 }
 
@@ -979,7 +1014,7 @@ static void do_open(HWND hwnd)
 {
     OPENFILENAMEA ofn;
     char path[MAX_PATH] = "";
-    int snapped = 0;
+    int snapped = 0, switched = 0;
 
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
@@ -990,9 +1025,21 @@ static void do_open(HWND hwnd)
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
 
     if (GetOpenFileNameA(&ofn)) {
-        if (load_ppm(path, &snapped)) {
+        if (load_ppm(path, &snapped, &switched)) {
             strcpy(filename, path);
             dirty = 0;
+            if (switched) {
+                CheckMenuRadioItem(GetMenu(hwnd), ID_PAL_PP, ID_PAL_PIET,
+                                   palette_mode == PAL_PIETPP ? ID_PAL_PP : ID_PAL_PIET,
+                                   MF_BYCOMMAND);
+                MessageBoxA(hwnd,
+                            palette_mode == PAL_PIET
+                              ? "This is a classic Piet program; the palette has been "
+                                "switched to Piet."
+                              : "This is a Piet++ program; the palette has been switched "
+                                "to Piet++.",
+                            "Open", MB_ICONINFORMATION);
+            }
             if (snapped)
                 MessageBoxA(hwnd,
                             "Some colours were not on the Piet++ palette and have been "
@@ -1259,13 +1306,19 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev_inst, LPSTR cmdline, int show)
     if (!hwnd_main) return 1;
 
     if (cmdline && cmdline[0]) {
-        int snapped = 0;
+        int snapped = 0, switched = 0;
         char path[MAX_PATH];
         char *p = cmdline;
         if (*p == '"') { p++; strncpy(path, p, MAX_PATH - 1); path[MAX_PATH - 1] = 0;
                          { char *q = strchr(path, '"'); if (q) *q = 0; } }
         else { strncpy(path, p, MAX_PATH - 1); path[MAX_PATH - 1] = 0; }
-        if (load_ppm(path, &snapped)) strcpy(filename, path);
+        if (load_ppm(path, &snapped, &switched)) {
+            strcpy(filename, path);
+            if (switched)
+                CheckMenuRadioItem(GetMenu(hwnd_main), ID_PAL_PP, ID_PAL_PIET,
+                                   palette_mode == PAL_PIETPP ? ID_PAL_PP : ID_PAL_PIET,
+                                   MF_BYCOMMAND);
+        }
     }
 
     ShowWindow(hwnd_main, show);

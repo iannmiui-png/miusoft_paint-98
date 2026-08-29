@@ -1,13 +1,15 @@
 /*
  * pietpaint.c -- a small codel editor for Piet++.
  *
- * A pencil, a fill bucket, an eyedropper and the 64-colour Piet++ palette:
- * every channel is one of 0x00, 0x55, 0xAA, 0xFF. Saves and loads plain PPM
- * (P3), one pixel per codel, which is what a Piet++ interpreter wants to read.
+ * A pencil, a fill bucket, an eyedropper and two palettes: the 64-colour
+ * Piet++ space, where every channel is one of 0x00, 0x55, 0xAA, 0xFF, and the
+ * classic 20-colour Piet palette. Saves and loads plain PPM (P3), one pixel
+ * per codel, which is what an interpreter wants to read.
  *
  * The status bar names the command produced by the transition from the
- * previously selected colour to the current one, so you can compose a program
- * by picking colours rather than by doing arithmetic in your head.
+ * previously selected colour to the current one -- in whichever dialect the
+ * palette is set to -- so you can compose a program by picking colours rather
+ * than by doing arithmetic in your head.
  *
  * Build (MinGW):   gcc -O2 -mwindows -o pietpaint.exe pietpaint.c -lcomdlg32
  * Build (MSVC):    cl /O2 pietpaint.c user32.lib gdi32.lib comdlg32.lib
@@ -42,30 +44,25 @@
 #define ID_GRID   204
 #define ID_ZOOMIN 205
 #define ID_ZOOMOUT 206
+#define ID_PAL_PP 401
+#define ID_PAL_PIET 402
 #define ID_ABOUT  301
 
 /* ---------------------------------------------------------------- palette */
 
+/* A codel is just its colour. Both palettes are subsets of RGB, so the canvas
+   stores COLORREFs and each palette knows how to read a colour back. */
+
 static const int LEVEL[4] = { 0x00, 0x55, 0xAA, 0xFF };
 
-/* A codel is stored as three 0..3 channel levels packed r*16 + g*4 + b. */
-typedef unsigned char Codel;
+#define PAL_PIETPP 0
+#define PAL_PIET   1
 
-#define CR(c) (((c) >> 4) & 3)
-#define CG(c) (((c) >> 2) & 3)
-#define CB(c) ((c) & 3)
-#define MKC(r, g, b) (Codel)(((r) << 4) | ((g) << 2) | (b))
+#define C_BLACK RGB(0x00, 0x00, 0x00)
+#define C_WHITE RGB(0xFF, 0xFF, 0xFF)
 
-#define BLACK MKC(0, 0, 0)
-#define WHITE MKC(3, 3, 3)
-
-static COLORREF codel_rgb(Codel c)
-{
-    return RGB(LEVEL[CR(c)], LEVEL[CG(c)], LEVEL[CB(c)]);
-}
-
-/* Command table, indexed [dG & 1][dB & 3][dR & 3]. */
-static const char *COMMANDS[2][4][4] = {
+/* Piet++: command from the per-channel deltas, [dG & 1][dB & 3][dR & 3]. */
+static const char *PP_COMMANDS[2][4][4] = {
     { { "Noop",      "Push-Int", "Push-Stack",   "Pop"     },
       { "Dup",       "Roll",     "Roll-Context", "Push-up" },
       { "Push-down", "Pull-up",  "Up",           "Down"    },
@@ -76,41 +73,105 @@ static const char *COMMANDS[2][4][4] = {
       { "Read",      "Write",    "Pointer",      "Toggle"  } }
 };
 
-static const char *command_for(Codel from, Codel to)
+/* Piet: command from hue and lightness change, [lightness][hue]. */
+static const char *PIET_COMMANDS[3][6] = {
+    { "Noop", "Add",      "Divide", "Greater", "Duplicate",  "In(char)"   },
+    { "Push", "Subtract", "Mod",    "Pointer", "Roll",       "Out(number)"},
+    { "Pop",  "Multiply", "Not",    "Switch",  "In(number)", "Out(char)"  }
+};
+
+/* Eighteen hues by lightness: light, normal, dark, in hue order
+   red, yellow, green, cyan, blue, magenta. */
+static const COLORREF PIET_PALETTE[3][6] = {
+    { RGB(0xFF,0xC0,0xC0), RGB(0xFF,0xFF,0xC0), RGB(0xC0,0xFF,0xC0),
+      RGB(0xC0,0xFF,0xFF), RGB(0xC0,0xC0,0xFF), RGB(0xFF,0xC0,0xFF) },
+    { RGB(0xFF,0x00,0x00), RGB(0xFF,0xFF,0x00), RGB(0x00,0xFF,0x00),
+      RGB(0x00,0xFF,0xFF), RGB(0x00,0x00,0xFF), RGB(0xFF,0x00,0xFF) },
+    { RGB(0xC0,0x00,0x00), RGB(0xC0,0xC0,0x00), RGB(0x00,0xC0,0x00),
+      RGB(0x00,0xC0,0xC0), RGB(0x00,0x00,0xC0), RGB(0xC0,0x00,0xC0) }
+};
+
+static int palette_mode = PAL_PIETPP;
+
+static int pp_level(int v)
 {
-    int dr, dg, db;
-
-    if (from == BLACK || to == BLACK) return "(black: wall)";
-    if (from == WHITE || to == WHITE) return "(white: free zone)";
-
-    dr = (CR(to) - CR(from)) & 3;
-    dg = (CG(to) - CG(from)) & 1;   /* the high green bit is ignored */
-    db = (CB(to) - CB(from)) & 3;
-    return COMMANDS[dg][db][dr];
+    int i;
+    for (i = 0; i < 4; i++) if (LEVEL[i] == v) return i;
+    return -1;
 }
 
-/* The palette laid out as four rows of sixteen: one row per green level, and
-   within a row the red level changes every four swatches while blue cycles. */
-static Codel palette_at(int row, int col)
+/* Piet++ colour -> channel levels. Returns 0 if the colour is off-palette. */
+static int pp_levels(COLORREF c, int *r, int *g, int *b)
 {
-    return MKC(col / 4, row, col % 4);
+    *r = pp_level(GetRValue(c));
+    *g = pp_level(GetGValue(c));
+    *b = pp_level(GetBValue(c));
+    return *r >= 0 && *g >= 0 && *b >= 0;
+}
+
+/* Piet colour -> hue and lightness. Returns 0 if the colour is off-palette. */
+static int piet_hl(COLORREF c, int *hue, int *light)
+{
+    int l, h;
+    for (l = 0; l < 3; l++)
+        for (h = 0; h < 6; h++)
+            if (PIET_PALETTE[l][h] == c) { *hue = h; *light = l; return 1; }
+    return 0;
+}
+
+static const char *command_for(COLORREF from, COLORREF to)
+{
+    if (from == C_BLACK || to == C_BLACK) return "(black: wall)";
+    if (from == C_WHITE || to == C_WHITE) return "(white: free zone)";
+
+    if (palette_mode == PAL_PIETPP) {
+        int fr, fg, fb, tr, tg, tb;
+        if (!pp_levels(from, &fr, &fg, &fb) || !pp_levels(to, &tr, &tg, &tb))
+            return "(off palette)";
+        /* the high green bit is ignored */
+        return PP_COMMANDS[(tg - fg) & 1][(tb - fb) & 3][(tr - fr) & 3];
+    } else {
+        int fh, fl, th, tl;
+        if (!piet_hl(from, &fh, &fl) || !piet_hl(to, &th, &tl))
+            return "(off palette)";
+        return PIET_COMMANDS[((tl - fl) % 3 + 3) % 3][((th - fh) % 6 + 6) % 6];
+    }
+}
+
+/* Palette geometry. Piet++ is four rows of sixteen (a row per green level,
+   red changing every four swatches, blue cycling). Piet is three rows of six
+   plus a fourth row holding white and black. */
+static int pal_rows(void) { return 4; }
+static int pal_cols(void) { return palette_mode == PAL_PIETPP ? 16 : 6; }
+
+static int palette_at(int row, int col, COLORREF *out)
+{
+    if (row < 0 || col < 0 || row >= pal_rows() || col >= pal_cols()) return 0;
+    if (palette_mode == PAL_PIETPP) {
+        *out = RGB(LEVEL[col / 4], LEVEL[row], LEVEL[col % 4]);
+        return 1;
+    }
+    if (row < 3) { *out = PIET_PALETTE[row][col]; return 1; }
+    if (col == 0) { *out = C_WHITE; return 1; }
+    if (col == 1) { *out = C_BLACK; return 1; }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ state */
 
-static Codel canvas[MAX_H][MAX_W];
+static COLORREF canvas[MAX_H][MAX_W];
 static int cw = DEF_W, ch = DEF_H;
 static int zoom = 16;
 static int show_grid = 1;
 static int tool = ID_PENCIL;
-static Codel cur = MKC(1, 0, 0);
-static Codel prev = MKC(0, 0, 0);
+static COLORREF cur = RGB(0x55, 0x00, 0x00);
+static COLORREF prev = RGB(0x00, 0x55, 0x55);
 static int hover_x = -1, hover_y = -1;
 static int dirty = 0;
 static char filename[MAX_PATH] = "";
 static HWND hwnd_main;
 
-static void set_colour(Codel c)
+static void set_colour(COLORREF c)
 {
     if (c != cur) { prev = cur; cur = c; }
 }
@@ -120,14 +181,14 @@ static void canvas_clear(void)
     int x, y;
     for (y = 0; y < MAX_H; y++)
         for (x = 0; x < MAX_W; x++)
-            canvas[y][x] = WHITE;
+            canvas[y][x] = C_WHITE;
 }
 
 /* -------------------------------------------------------------- flood fill */
 
-static void fill(int x, int y, Codel to)
+static void fill(int x, int y, COLORREF to)
 {
-    Codel from;
+    COLORREF from;
     int *stack, sp = 0, cap = cw * ch;
 
     if (x < 0 || y < 0 || x >= cw || y >= ch) return;
@@ -164,12 +225,13 @@ static int save_ppm(const char *path)
     int x, y;
 
     if (!f) return 0;
-    fprintf(f, "P3\n# Piet++ program, one pixel per codel\n%d %d\n255\n", cw, ch);
+    fprintf(f, "P3\n# %s program, one pixel per codel\n%d %d\n255\n",
+            palette_mode == PAL_PIETPP ? "Piet++" : "Piet", cw, ch);
     for (y = 0; y < ch; y++) {
         for (x = 0; x < cw; x++) {
-            Codel c = canvas[y][x];
+            COLORREF c = canvas[y][x];
             fprintf(f, "%3d %3d %3d%s",
-                    LEVEL[CR(c)], LEVEL[CG(c)], LEVEL[CB(c)],
+                    GetRValue(c), GetGValue(c), GetBValue(c),
                     x + 1 == cw ? "" : "  ");
         }
         fputc('\n', f);
@@ -205,6 +267,29 @@ static int nearest_level(int v)
     return best;
 }
 
+/* Nearest colour on the active palette, by squared RGB distance. */
+static COLORREF snap(int r, int g, int b)
+{
+    if (palette_mode == PAL_PIETPP)
+        return RGB(LEVEL[nearest_level(r)], LEVEL[nearest_level(g)], LEVEL[nearest_level(b)]);
+    else {
+        COLORREF best = C_WHITE;
+        long bd = -1;
+        int l, h, i;
+        COLORREF cand;
+        for (i = 0; i < 20; i++) {
+            if (i < 18) { l = i / 6; h = i % 6; cand = PIET_PALETTE[l][h]; }
+            else cand = (i == 18) ? C_WHITE : C_BLACK;
+            {
+                long dr = r - GetRValue(cand), dg = g - GetGValue(cand), db = b - GetBValue(cand);
+                long d = dr * dr + dg * dg + db * db;
+                if (bd < 0 || d < bd) { bd = d; best = cand; }
+            }
+        }
+        return best;
+    }
+}
+
 static int load_ppm(const char *path, int *snapped)
 {
     FILE *f = fopen(path, "rb");
@@ -219,14 +304,16 @@ static int load_ppm(const char *path, int *snapped)
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
             int r, g, b;
+            COLORREF got;
             if (!ppm_token(f, &c1) || !ppm_token(f, &c2) || !ppm_token(f, &c3)) {
                 fclose(f); return 0;
             }
-            r = nearest_level(c1 * 255 / (maxv ? maxv : 255));
-            g = nearest_level(c2 * 255 / (maxv ? maxv : 255));
-            b = nearest_level(c3 * 255 / (maxv ? maxv : 255));
-            if (LEVEL[r] != c1 || LEVEL[g] != c2 || LEVEL[b] != c3) *snapped = 1;
-            canvas[y][x] = MKC(r, g, b);
+            r = c1 * 255 / (maxv ? maxv : 255);
+            g = c2 * 255 / (maxv ? maxv : 255);
+            b = c3 * 255 / (maxv ? maxv : 255);
+            got = snap(r, g, b);
+            if (got != RGB(r, g, b)) *snapped = 1;
+            canvas[y][x] = got;
         }
     }
     fclose(f);
@@ -239,7 +326,7 @@ static int load_ppm(const char *path, int *snapped)
 static void draw_status(HDC dc, RECT *rc)
 {
     char buf[256];
-    Codel c = cur;
+    char where[32] = "";
     RECT bar = *rc;
     HBRUSH bg = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
 
@@ -248,16 +335,14 @@ static void draw_status(HDC dc, RECT *rc)
     DeleteObject(bg);
 
     if (hover_x >= 0)
-        sprintf(buf, "(%d,%d)  #%02X%02X%02X -> #%02X%02X%02X = %s   %dx%d",
-                hover_x, hover_y,
-                LEVEL[CR(prev)], LEVEL[CG(prev)], LEVEL[CB(prev)],
-                LEVEL[CR(c)], LEVEL[CG(c)], LEVEL[CB(c)],
-                command_for(prev, c), cw, ch);
-    else
-        sprintf(buf, "#%02X%02X%02X -> #%02X%02X%02X = %s   %dx%d",
-                LEVEL[CR(prev)], LEVEL[CG(prev)], LEVEL[CB(prev)],
-                LEVEL[CR(c)], LEVEL[CG(c)], LEVEL[CB(c)],
-                command_for(prev, c), cw, ch);
+        sprintf(where, "(%d,%d)  ", hover_x, hover_y);
+
+    sprintf(buf, "%s%s   #%02X%02X%02X -> #%02X%02X%02X = %s   %dx%d",
+            where,
+            palette_mode == PAL_PIETPP ? "Piet++" : "Piet",
+            GetRValue(prev), GetGValue(prev), GetBValue(prev),
+            GetRValue(cur), GetGValue(cur), GetBValue(cur),
+            command_for(prev, cur), cw, ch);
 
     SetBkMode(dc, TRANSPARENT);
     TextOutA(dc, bar.left + 6, bar.top + 4, buf, (int)strlen(buf));
@@ -274,11 +359,13 @@ static void draw_palette(HDC dc, RECT *rc)
     FillRect(dc, &bar, bg);
     DeleteObject(bg);
 
-    for (row = 0; row < PAL_ROWS; row++) {
-        for (col = 0; col < PAL_COLS; col++) {
-            Codel c = palette_at(row, col);
+    for (row = 0; row < pal_rows(); row++) {
+        for (col = 0; col < pal_cols(); col++) {
+            COLORREF c;
             RECT r;
-            HBRUSH b = CreateSolidBrush(codel_rgb(c));
+            HBRUSH b;
+            if (!palette_at(row, col, &c)) continue;
+            b = CreateSolidBrush(c);
             r.left   = bar.left + 4 + col * SWATCH;
             r.top    = bar.top + 4 + row * SWATCH;
             r.right  = r.left + SWATCH - 2;
@@ -286,7 +373,7 @@ static void draw_palette(HDC dc, RECT *rc)
             FillRect(dc, &r, b);
             DeleteObject(b);
             if (c == cur) {
-                HPEN pen = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+                HPEN pen = CreatePen(PS_SOLID, 2, RGB(255, 128, 0));
                 HPEN old = (HPEN)SelectObject(dc, pen);
                 HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
                 Rectangle(dc, r.left - 2, r.top - 2, r.right + 2, r.bottom + 2);
@@ -310,7 +397,7 @@ static void on_paint(HWND hwnd)
     for (y = 0; y < ch; y++) {
         for (x = 0; x < cw; x++) {
             RECT r;
-            HBRUSH b = CreateSolidBrush(codel_rgb(canvas[y][x]));
+            HBRUSH b = CreateSolidBrush(canvas[y][x]);
             r.left = x * zoom; r.top = y * zoom;
             r.right = r.left + zoom; r.bottom = r.top + zoom;
             FillRect(dc, &r, b);
@@ -340,7 +427,7 @@ static void on_paint(HWND hwnd)
 
 /* ------------------------------------------------------------------ input */
 
-static int palette_hit(HWND hwnd, int mx, int my, Codel *out)
+static int palette_hit(HWND hwnd, int mx, int my, COLORREF *out)
 {
     RECT rc;
     int top, row, col;
@@ -350,9 +437,7 @@ static int palette_hit(HWND hwnd, int mx, int my, Codel *out)
     if (my < top + 4) return 0;
     row = (my - top - 4) / SWATCH;
     col = (mx - 4) / SWATCH;
-    if (row < 0 || row >= PAL_ROWS || col < 0 || col >= PAL_COLS) return 0;
-    *out = palette_at(row, col);
-    return 1;
+    return palette_at(row, col, out);
 }
 
 static void apply_tool(HWND hwnd, int mx, int my, int right)
@@ -434,7 +519,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN: {
         int mx = LOWORD(lp), my = HIWORD(lp);
-        Codel c;
+        COLORREF c;
         if (palette_hit(hwnd, mx, my, &c)) {
             set_colour(c);
             InvalidateRect(hwnd, NULL, FALSE);
@@ -468,6 +553,21 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             tool = LOWORD(wp);
             CheckMenuRadioItem(GetMenu(hwnd), ID_PENCIL, ID_PICK, tool, MF_BYCOMMAND);
             break;
+        case ID_PAL_PP:
+        case ID_PAL_PIET:
+            palette_mode = (LOWORD(wp) == ID_PAL_PP) ? PAL_PIETPP : PAL_PIET;
+            CheckMenuRadioItem(GetMenu(hwnd), ID_PAL_PP, ID_PAL_PIET,
+                               LOWORD(wp), MF_BYCOMMAND);
+            /* keep drawing with something that exists in the new palette */
+            if (palette_mode == PAL_PIET) {
+                cur = RGB(0xFF, 0x00, 0x00);
+                prev = RGB(0xFF, 0xFF, 0x00);
+            } else {
+                cur = RGB(0x55, 0x00, 0x00);
+                prev = RGB(0x00, 0x55, 0x55);
+            }
+            InvalidateRect(hwnd, NULL, TRUE);
+            break;
         case ID_GRID:
             show_grid = !show_grid;
             CheckMenuItem(GetMenu(hwnd), ID_GRID, show_grid ? MF_CHECKED : MF_UNCHECKED);
@@ -483,9 +583,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         case ID_ABOUT:
             MessageBoxA(hwnd,
-                        "A codel editor for Piet++.\n\n"
+                        "A codel editor for Piet and Piet++.\n\n"
                         "Left click paints, right click picks up a colour, and the status "
-                        "bar names the command that the last colour change would perform.\n\n"
+                        "bar names the command that the last colour change would perform "
+                        "in the dialect the palette is set to.\n\n"
                         "Saves plain PPM (P3), one pixel per codel.",
                         "About", MB_ICONINFORMATION);
             break;
@@ -497,7 +598,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         on_paint(hwnd);
         return 0;
     case WM_CLOSE:
-        if (dirty && MessageBoxA(hwnd, "Discard unsaved changes?", "Piet++ Paint",
+        if (dirty && MessageBoxA(hwnd, "Discard unsaved changes?", "Piet Paint",
                                  MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
             return 0;
         DestroyWindow(hwnd);
@@ -514,6 +615,7 @@ static HMENU build_menu(void)
     HMENU bar = CreateMenu();
     HMENU file = CreatePopupMenu();
     HMENU tools = CreatePopupMenu();
+    HMENU pal = CreatePopupMenu();
     HMENU help = CreatePopupMenu();
 
     AppendMenuA(file, MF_STRING, ID_NEW, "&New\tCtrl+N");
@@ -530,10 +632,14 @@ static HMENU build_menu(void)
     AppendMenuA(tools, MF_STRING, ID_ZOOMIN, "Zoom &in\t+");
     AppendMenuA(tools, MF_STRING, ID_ZOOMOUT, "Zoom &out\t-");
 
+    AppendMenuA(pal, MF_STRING | MF_CHECKED, ID_PAL_PP, "Piet&++ (64 colours)");
+    AppendMenuA(pal, MF_STRING, ID_PAL_PIET, "&Piet (20 colours)");
+
     AppendMenuA(help, MF_STRING, ID_ABOUT, "&About");
 
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)file, "&File");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)tools, "&Tools");
+    AppendMenuA(bar, MF_POPUP, (UINT_PTR)pal, "&Palette");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)help, "&Help");
     return bar;
 }
@@ -563,7 +669,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev_inst, LPSTR cmdline, int show)
     wc.lpszClassName = "PietPaint";
     if (!RegisterClassA(&wc)) return 1;
 
-    hwnd_main = CreateWindowA("PietPaint", "Piet++ Paint",
+    hwnd_main = CreateWindowA("PietPaint", "Piet Paint",
                               WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT,
                               DEF_W * 16 + 16, DEF_H * 16 + PAL_H + STATUS_H + 64,

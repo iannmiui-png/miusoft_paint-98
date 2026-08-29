@@ -48,8 +48,7 @@ jobs:
       - run: pip install pillow
       - name: Run the example programs
         run: |
-          test "$(python3 piet.py examples/rng_piet.ppm)" = "4"
-          test "$(python3 piet.py examples/rng_piet2.ppm)" = "4"
+          test "$(python3 piet.py Examples/XKCD2112.ppm)" = "4"
 
   release:
     needs: windows
